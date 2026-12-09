@@ -10,8 +10,8 @@
 //! Logs stream over RTT (defmt). It measures:
 //!
 //! 1. Argon2id cost at a few (memory, passes) settings, so we can pick a point
-//!    where one unlock across 8 slots is tolerable.
-//! 2. One full `store` + `attempt` round-trip, the real unlock latency.
+//!    where one unlock is tolerable.
+//! 2. One full `set_pin` + `attempt` round-trip, the real unlock latency.
 //! 3. That the RTC backup registers survive a write/read and that
 //!    `backup::is_live` round-trips through real hardware registers.
 //!
@@ -29,9 +29,8 @@ use {defmt_rtt as _, panic_probe as _};
 
 use vomit_core::backup::BackupStore;
 use vomit_core::kdf::{stretch_pin, Block, KdfParams};
-use vomit_core::render::{Charset, Format};
 use vomit_core::seed::Seed;
-use vomit_core::vault::{Config, Vault, SLOTS};
+use vomit_core::vault::{Config, Vault};
 
 /// Argon2 scratch. `const fn` Block::new keeps it in .bss, off the stack.
 /// 96 blocks = 96 KiB; the F411 has 128 KiB SRAM.
@@ -86,7 +85,7 @@ async fn main(_spawner: Spawner) {
     defmt::info!("vomit-bench on STM32F411, assuming {} Hz SYSCLK", HZ);
 
     // ---- 1. Argon2id cost sweep ----
-    defmt::info!("--- argon2id sweep (1 slot) ---");
+    defmt::info!("--- argon2id sweep ---");
     let salt = [0x5au8; 16];
     let pin = [100u16, 64, 116];
     for &(blocks, passes) in &[(8usize, 1u32), (16, 3), (32, 3), (64, 3), (96, 3), (96, 4)] {
@@ -94,15 +93,7 @@ async fn main(_spawner: Spawner) {
         let c = cycles(|| {
             let _ = stretch_pin(&pin, &salt, KdfParams { passes }, mem);
         });
-        defmt::info!(
-            "  m={=usize} KiB t={=u32}: {=u32} cycles = {=u32} ms  (x{=usize} slots = {=u32} ms)",
-            blocks,
-            passes,
-            c,
-            c / (HZ / 1000),
-            SLOTS,
-            (c / (HZ / 1000)) * SLOTS as u32,
-        );
+        defmt::info!("  m={=usize} KiB t={=u32}: {=u32} cycles = {=u32} ms", blocks, passes, c, c / (HZ / 1000),);
     }
 
     // ---- 2. real vault round-trip ----
@@ -117,15 +108,14 @@ async fn main(_spawner: Spawner) {
         Ok(()) => defmt::info!("  init ok"),
         Err(e) => defmt::error!("  init failed: {}", defmt::Debug2Format(&e)),
     }
-    let fmt = Format { charset: Charset::Printable, length: 32 };
     let t = Instant::now();
-    match vault.store(&mut bkp, &cfg, mem, 0, &pin, &Seed::from_bytes([0x22; 32]), &fmt, salt, b"", 0) {
-        Ok(()) => defmt::info!("  store ok in {} ms", t.elapsed().as_millis()),
-        Err(e) => defmt::error!("  store failed: {}", defmt::Debug2Format(&e)),
+    match vault.set_pin(&mut bkp, &cfg, mem, &pin, &Seed::from_bytes([0x22; 32]), salt, b"", 0) {
+        Ok(()) => defmt::info!("  set_pin ok in {} ms", t.elapsed().as_millis()),
+        Err(e) => defmt::error!("  set_pin failed: {}", defmt::Debug2Format(&e)),
     }
     let t = Instant::now();
     let a = vault.attempt(&mut bkp, &cfg, mem, &pin, 0);
-    defmt::info!("  attempt (1 slot) in {} ms -> {}", t.elapsed().as_millis(), defmt::Debug2Format(&a));
+    defmt::info!("  attempt in {} ms -> {}", t.elapsed().as_millis(), defmt::Debug2Format(&a));
 
     // ---- 3. backup register persistence ----
     defmt::info!("--- backup registers ---");

@@ -3,7 +3,7 @@ name = "vomit-core"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "Crypto core for vomit-enforcer: PIN-locked seed vault with throttling, wipe and key rotation, passphrase derivation."
+description = "Crypto core for vomit-enforcer: a PIN-locked seed with throttling, wipe and key rotation."
 
 [dependencies]
 argon2 = { version = "0.5", default-features = false, features = ["zeroize"] }

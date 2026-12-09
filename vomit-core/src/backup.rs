@@ -7,7 +7,7 @@
 //! back).
 //!
 //! ```text
-//! word 0       magic "VOM3" (written last on init, so half-initialised = dead)
+//! word 0       magic "VOM4" (written last on init, so half-initialised = dead)
 //! word 1..=8   master key A (active on even epochs)
 //! word 9..=16  master key B (active on odd epochs)
 //! word 17      epoch
@@ -26,7 +26,7 @@ const EPOCH: usize = 17;
 const FAILURES: usize = 18;
 const FAILURES_CHECK: usize = 19;
 
-const MAGIC: u32 = u32::from_le_bytes(*b"VOM3");
+const MAGIC: u32 = u32::from_le_bytes(*b"VOM4");
 
 /// Whatever holds the backup registers. On the device that's `RTC->BKPxR`;
 /// in tests it's an array.

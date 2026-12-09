@@ -5,7 +5,7 @@
 //! * CTAP 2.0 with PIN protocol 1, ES256 credentials and the `hmac-secret`
 //!   extension. No U2F, no discoverable credentials.
 //! * **Nothing works without the PIN.** The key material for every credential
-//!   comes from the vault slot the PIN unlocks, and it is only held in RAM
+//!   comes from the seed the PIN unlocks, and it is only held in RAM
 //!   for [`TOKEN_TTL_MS`] after a correct PIN. A request without proof of the
 //!   PIN is answered with "PIN required".
 //! * Wrong PINs are counted, throttled and finally answered with a wipe by
@@ -16,7 +16,6 @@
 
 use vomit_core::backup::BackupStore;
 use vomit_core::kdf::Block;
-use vomit_core::render::{Charset, Format};
 use vomit_core::seed::Seed;
 use vomit_core::vault::{Attempt, Config, Vault};
 use zeroize::Zeroizing;
@@ -33,10 +32,6 @@ pub const MAX_MSG: usize = vomit_link::frame::MAX_PAYLOAD;
 /// How long after a correct PIN the unlocked seed stays in RAM.
 pub const TOKEN_TTL_MS: u64 = 60_000;
 
-/// One PIN, one slot, for now.
-const SLOT: usize = 0;
-/// Slots carry a passphrase format for typed output. FIDO does not use it.
-const FORMAT: Format = Format { charset: Charset::Printable, length: 32 };
 const MIN_PIN_LEN: usize = 4;
 
 // Authenticator data flags.
@@ -66,7 +61,7 @@ pub trait Platform {
     fn user_presence(&mut self) -> Presence;
 }
 
-/// The slot unlocked by the last correct PIN.
+/// The seed unlocked by the last correct PIN.
 struct Session {
     token: Zeroizing<[u8; 32]>,
     seed: Seed,
@@ -133,7 +128,7 @@ impl<'v, B: BackupStore> Authenticator<'v, B> {
     }
 
     pub fn pin_is_set(&self) -> bool {
-        self.vault.status(&self.bkp).is_some_and(|s| s.used.iter().any(|&used| used))
+        self.vault.status(&self.bkp).is_some_and(|s| s.pin_set)
     }
 
     fn retries(&self) -> u64 {
@@ -247,8 +242,8 @@ impl<'v, B: BackupStore> Authenticator<'v, B> {
         self.key_agreement.shared_secret(&key.0, &key.1).ok_or(INVALID_PARAMETER)
     }
 
-    /// Setting the first PIN creates the vault and one slot with a fresh
-    /// random seed behind that PIN.
+    /// Setting the first PIN creates the vault with a fresh random seed
+    /// behind that PIN.
     fn set_pin(
         &mut self,
         p: &mut impl Platform,
@@ -273,38 +268,25 @@ impl<'v, B: BackupStore> Authenticator<'v, B> {
         }
         let mut seed = Zeroizing::new([0u8; 32]);
         p.random(&mut seed[..]);
-        self.store(p, memory, SLOT, &pin, &Seed::from_bytes(*seed), &FORMAT)
+        self.store(p, memory, &pin, &Seed::from_bytes(*seed))
     }
 
-    fn store(
-        &mut self,
-        p: &mut impl Platform,
-        memory: &mut [Block],
-        slot: usize,
-        pin: &[u8; 16],
-        seed: &Seed,
-        format: &Format,
-    ) -> Result<()> {
+    fn store(&mut self, p: &mut impl Platform, memory: &mut [Block], pin: &[u8; 16], seed: &Seed) -> Result<()> {
         let (mut salt, mut noise) = ([0u8; 16], [0u8; 16]);
         p.random(&mut salt);
         p.random(&mut noise);
         let now = p.now_ms();
         self.vault
-            .store(&mut self.bkp, &self.cfg, memory, slot, &pin_values(pin), seed, format, salt, &noise, now)
+            .set_pin(&mut self.bkp, &self.cfg, memory, &pin_values(pin), seed, salt, &noise, now)
             .map_err(|_| OTHER)
     }
 
     /// Check a PIN against the vault, which counts, throttles and wipes as it
-    /// sees fit. On success: which slot, its seed and its format.
-    fn try_pin(
-        &mut self,
-        p: &mut impl Platform,
-        memory: &mut [Block],
-        pin: &[u8; 16],
-    ) -> Result<(usize, Seed, Format)> {
+    /// sees fit. On success, the seed.
+    fn try_pin(&mut self, p: &mut impl Platform, memory: &mut [Block], pin: &[u8; 16]) -> Result<Seed> {
         let now = p.now_ms();
         match self.vault.attempt(&mut self.bkp, &self.cfg, memory, &pin_values(pin), now) {
-            Attempt::Unlocked { slot, seed, format } => Ok((slot, seed, format)),
+            Attempt::Unlocked(seed) => Ok(seed),
             Attempt::TooSoon { .. } => Err(PIN_AUTH_BLOCKED),
             Attempt::Misconfigured => Err(OTHER),
             wrong @ (Attempt::Wrong { .. } | Attempt::Wiped) => {
@@ -327,7 +309,7 @@ impl<'v, B: BackupStore> Authenticator<'v, B> {
         Ok(hash)
     }
 
-    /// A correct PIN unlocks the slot's seed into RAM and returns a token (to
+    /// A correct PIN unlocks the seed into RAM and returns a token (to
     /// the host, encrypted) that later requests must prove they hold.
     fn get_pin_token(
         &mut self,
@@ -341,7 +323,7 @@ impl<'v, B: BackupStore> Authenticator<'v, B> {
         }
         let shared = self.shared_secret(key)?;
         let pin = Self::decrypt_pin_hash(&shared, pin_hash_enc)?;
-        let (_, seed, _) = self.try_pin(p, memory, &pin)?;
+        let seed = self.try_pin(p, memory, &pin)?;
 
         let mut token = Zeroizing::new([0u8; 32]);
         p.random(&mut token[..]);
@@ -369,11 +351,11 @@ impl<'v, B: BackupStore> Authenticator<'v, B> {
             return Err(PIN_AUTH_INVALID);
         }
         let old = Self::decrypt_pin_hash(&shared, pin_hash_enc)?;
-        let (slot, seed, format) = self.try_pin(p, memory, &old)?;
+        let seed = self.try_pin(p, memory, &old)?;
         let new = new_pin_hash(&shared, new_pin_enc)?;
         // Tokens handed out under the old PIN are no longer good.
         self.session = None;
-        self.store(p, memory, slot, &new, &seed, &format)
+        self.store(p, memory, &new, &seed)
     }
 
     // ---- authenticatorReset (0x07) -----------------------------------------
@@ -390,7 +372,7 @@ impl<'v, B: BackupStore> Authenticator<'v, B> {
 
     // ---- shared by makeCredential and getAssertion -------------------------
 
-    /// Credentials need the slot seed, which is only in RAM after a correct
+    /// Credentials need the seed, which is only in RAM after a correct
     /// PIN. So the request must prove it holds this session's PIN token by
     /// MACing its client data hash with it. Returns the seed.
     fn authorize(
@@ -474,7 +456,7 @@ impl<'v, B: BackupStore> Authenticator<'v, B> {
         presence(p)?;
 
         let device_key = self.vault.device_key(&self.bkp).ok_or(OTHER)?;
-        let credential = cred::create(&seed, &device_key, &rp_id_hash, &mut |out| p.random(out));
+        let credential = cred::create(cred::KNOWN_FLAGS, &seed, &device_key, &rp_id_hash, &mut |out| p.random(out));
         let (x, y) = credential.public();
 
         // rpIdHash | flags | signCount | aaguid | idLen | id | public key | extensions

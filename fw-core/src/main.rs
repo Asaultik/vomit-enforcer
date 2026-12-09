@@ -52,7 +52,7 @@ const CFG: Config = Config {
     max_failures: 8,
     base_delay_ms: 1_000,
     max_delay_ms: 5 * 60_000,
-    admin_window_ms: 60_000,
+    change_window_ms: 60_000,
     kdf: KdfParams { passes: 3 },
 };
 

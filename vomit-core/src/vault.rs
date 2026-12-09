@@ -1,22 +1,20 @@
-//! PIN-locked seed slots in SRAM, under a rotating master key that lives in
-//! the backup registers.
+//! One seed behind one PIN, in SRAM, under a rotating master key that lives
+//! in the backup registers.
 //!
 //! Two layers:
 //!
 //! ```text
-//! inner, per slot   k_pin  = Argon2id(pin, salt)
-//!                   sealed = ChaCha20-Poly1305(k_pin, nonce = slot || seal_counter,
-//!                                              aad = "vomit-enforcer/v1/slot" || slot,
-//!                                              seed || format)
+//! inner        k_pin  = Argon2id(pin, salt)
+//!              sealed = ChaCha20-Poly1305(k_pin, nonce = seal_counter, aad = "vomit-enforcer/v2/pin", seed)
 //!
-//! outer, whole vault  k_e  = master key for epoch e (backup registers)
-//!                     buf  = ChaCha20-Poly1305(k_e, nonce = 0, aad = "vomit-enforcer/v1/vault" || e,
-//!                                              seal_counter || device_key || 8 x slot record)
+//! outer        k_e    = master key for epoch e (backup registers)
+//!              buf    = ChaCha20-Poly1305(k_e, nonce = 0, aad = "vomit-enforcer/v2/vault" || e,
+//!                                         device_key || PIN record)
 //! ```
 //!
-//! * Without the backup registers, SRAM is noise: not even the PIN tags can
-//!   be ground offline. The RTC tamper pin wipes the registers in hardware,
-//!   so a glitched CPU can't save the vault.
+//! * Without the backup registers, SRAM is noise: not even the PIN tag can be
+//!   ground offline. The RTC tamper pin wipes the registers in hardware, so a
+//!   glitched CPU can't save the vault.
 //! * Every change to the vault is written under a *new* master key into the
 //!   other of two buffers, then committed by bumping the epoch (one register
 //!   write). A reset at any point leaves one consistent vault. Since every
@@ -26,6 +24,9 @@
 //! * The failure counter lives in the backup registers and is bumped before
 //!   the PIN is checked. A reset can't skip or roll it back.
 //! * Anything that doesn't add up (bad outer tag, corrupt counter) wipes.
+//!
+//! Everything the device does for different sites comes from the one seed:
+//! per-site keys are derived from it, as on any FIDO2 key.
 
 use chacha20poly1305::aead::AeadInPlace;
 use chacha20poly1305::{ChaCha20Poly1305, Key, KeyInit, Nonce, Tag};
@@ -33,38 +34,34 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::backup::{self, BackupStore};
 use crate::kdf::{self, hkdf32_parts, Block, KdfParams, SALT_LEN};
-use crate::render::{Charset, Format};
 use crate::seed::{Seed, SEED_LEN};
 
 pub use crate::kdf::MAX_PIN_LEN;
 
-pub const SLOTS: usize = 8;
 /// Least Argon2 memory accepted, in 1 KiB blocks. Use far more on the device.
 pub const MIN_BLOCKS: usize = 8;
 /// Least entropy [`Vault::init`] accepts, in bytes.
 pub const MIN_ENTROPY: usize = 32;
-
-const TAG_LEN: usize = 16;
-const PAYLOAD_LEN: usize = SEED_LEN + 2; // seed, charset, length
-const SLOT_LEN: usize = 1 + SALT_LEN + 4 + PAYLOAD_LEN + TAG_LEN;
-const CTR_LEN: usize = 4;
 /// Length of [`Vault::device_key`].
 pub const DEVICE_KEY_LEN: usize = 32;
-const HDR_LEN: usize = CTR_LEN + DEVICE_KEY_LEN; // seal counter, device key
-const INNER_LEN: usize = HDR_LEN + SLOTS * SLOT_LEN;
 
-// Offsets inside one slot record.
-const S_USED: usize = 0;
-const S_SALT: usize = 1;
-const S_CTR: usize = S_SALT + SALT_LEN;
-const S_CT: usize = S_CTR + 4;
-const S_TAG: usize = S_CT + PAYLOAD_LEN;
+const TAG_LEN: usize = 16;
+const CTR_LEN: usize = 4;
 
-const SLOT_AAD: &[u8] = b"vomit-enforcer/v1/slot";
-const VAULT_AAD: &[u8] = b"vomit-enforcer/v1/vault";
-const MASTER_INIT: &[u8] = b"vomit-enforcer/v1/master-init";
-const MASTER_NEXT: &[u8] = b"vomit-enforcer/v1/master-next";
-const DEVICE_KEY: &[u8] = b"vomit-enforcer/v1/device-key";
+// The inner layer: device key, then the PIN record.
+const DEVICE_KEY_AT: usize = 0;
+const USED: usize = DEVICE_KEY_AT + DEVICE_KEY_LEN;
+const SALT: usize = USED + 1;
+const CTR: usize = SALT + SALT_LEN;
+const CT: usize = CTR + CTR_LEN;
+const PIN_TAG: usize = CT + SEED_LEN;
+const INNER_LEN: usize = PIN_TAG + TAG_LEN;
+
+const PIN_AAD: &[u8] = b"vomit-enforcer/v2/pin";
+const VAULT_AAD: &[u8] = b"vomit-enforcer/v2/vault";
+const MASTER_INIT: &[u8] = b"vomit-enforcer/v2/master-init";
+const MASTER_NEXT: &[u8] = b"vomit-enforcer/v2/master-next";
+const DEVICE_KEY: &[u8] = b"vomit-enforcer/v2/device-key";
 
 /// Fixed by the firmware, never stored in RAM where a glitch could change it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,9 +71,9 @@ pub struct Config {
     /// Lockout after the first wrong PIN. Doubles with each further one.
     pub base_delay_ms: u64,
     pub max_delay_ms: u64,
-    /// After a correct PIN, changing slots ([`Vault::store`], [`Vault::clear_slot`])
-    /// is allowed for this long. Outside it they return [`Error::Locked`].
-    pub admin_window_ms: u64,
+    /// After a correct PIN, [`Vault::set_pin`] may replace it for this long.
+    /// Outside it, once a PIN exists, it returns [`Error::Locked`].
+    pub change_window_ms: u64,
     pub kdf: KdfParams,
 }
 
@@ -85,7 +82,7 @@ impl Config {
         max_failures: 10,
         base_delay_ms: 1_000,
         max_delay_ms: 5 * 60_000,
-        admin_window_ms: 60_000,
+        change_window_ms: 60_000,
         kdf: KdfParams { passes: 3 },
     };
 
@@ -102,26 +99,18 @@ impl Config {
 pub enum Error {
     /// No master key: never initialised, or wiped. Call [`Vault::init`].
     Dead,
-    BadSlot,
     BadPin,
-    BadFormat,
-    /// Another slot already opens with this PIN.
-    PinInUse,
     /// Argon2 couldn't run with the memory given.
     Kdf,
     /// Less than [`MIN_ENTROPY`] bytes given to [`Vault::init`].
     Entropy,
-    /// Slots exist and no correct PIN was entered within the admin window.
+    /// A PIN is set and no correct PIN was entered within the change window.
     Locked,
 }
 
 #[derive(Debug)]
 pub enum Attempt {
-    Unlocked {
-        slot: usize,
-        seed: Seed,
-        format: Format,
-    },
+    Unlocked(Seed),
     Wrong {
         attempts_left: u32,
         retry_in_ms: u64,
@@ -138,7 +127,7 @@ pub enum Attempt {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Status {
-    pub used: [bool; SLOTS],
+    pub pin_set: bool,
     pub failures: u32,
     pub epoch: u32,
 }
@@ -150,8 +139,8 @@ pub struct Status {
 pub struct Vault {
     /// Caller's clock (ms). Not secret.
     locked_until_ms: u64,
-    /// Slot changes allowed until then (caller's clock). 0 = closed.
-    admin_until_ms: u64,
+    /// The PIN may be replaced until then (caller's clock). 0 = closed.
+    change_until_ms: u64,
     bufs: [[u8; INNER_LEN]; 2],
     tags: [[u8; TAG_LEN]; 2],
 }
@@ -162,26 +151,10 @@ fn blank() -> Inner {
     Zeroizing::new([0u8; INNER_LEN])
 }
 
-fn slot_rec(inner: &[u8; INNER_LEN], slot: usize) -> &[u8] {
-    &inner[HDR_LEN + slot * SLOT_LEN..HDR_LEN + (slot + 1) * SLOT_LEN]
-}
-
-fn slot_rec_mut(inner: &mut [u8; INNER_LEN], slot: usize) -> &mut [u8] {
-    &mut inner[HDR_LEN + slot * SLOT_LEN..HDR_LEN + (slot + 1) * SLOT_LEN]
-}
-
-fn slot_nonce(slot: usize, ctr: &[u8]) -> Nonce {
+fn pin_nonce(ctr: &[u8]) -> Nonce {
     let mut n = [0u8; 12];
-    n[0] = slot as u8;
-    n[1..5].copy_from_slice(ctr);
+    n[..CTR_LEN].copy_from_slice(ctr);
     n.into()
-}
-
-fn slot_aad(slot: usize) -> [u8; SLOT_AAD.len() + 1] {
-    let mut a = [0u8; SLOT_AAD.len() + 1];
-    a[..SLOT_AAD.len()].copy_from_slice(SLOT_AAD);
-    a[SLOT_AAD.len()] = slot as u8;
-    a
 }
 
 fn vault_aad(epoch: u32) -> [u8; VAULT_AAD.len() + 4] {
@@ -191,31 +164,10 @@ fn vault_aad(epoch: u32) -> [u8; VAULT_AAD.len() + 4] {
     a
 }
 
-fn format_bytes(f: &Format) -> Result<[u8; 2], Error> {
-    let c = match f.charset {
-        Charset::Printable => 0,
-        Charset::Alnum => 1,
-        Charset::Hex => 2,
-    };
-    if f.length == 0 || f.length > crate::render::MAX_LEN {
-        return Err(Error::BadFormat);
-    }
-    Ok([c, f.length as u8])
-}
-
-fn format_from(b: &[u8]) -> Format {
-    let charset = match b[0] {
-        1 => Charset::Alnum,
-        2 => Charset::Hex,
-        _ => Charset::Printable,
-    };
-    Format { charset, length: b[1] as usize }
-}
-
 impl Vault {
     /// All zeros. Not usable until [`Vault::init`].
     pub const fn new() -> Self {
-        Self { locked_until_ms: 0, admin_until_ms: 0, bufs: [[0; INNER_LEN]; 2], tags: [[0; TAG_LEN]; 2] }
+        Self { locked_until_ms: 0, change_until_ms: 0, bufs: [[0; INNER_LEN]; 2], tags: [[0; TAG_LEN]; 2] }
     }
 
     // ---- outer layer -------------------------------------------------------
@@ -283,8 +235,7 @@ impl Vault {
     // ---- lifecycle ---------------------------------------------------------
 
     /// Factory reset: forget everything, start an empty vault under a master
-    /// key derived from `entropy` (host supplied randomness + whatever noise
-    /// the device can scrape together; at least 32 good bytes in total).
+    /// key derived from `entropy` (at least 32 good bytes in total).
     pub fn init(&mut self, bkp: &mut impl BackupStore, entropy: &[u8]) -> Result<(), Error> {
         if entropy.len() < MIN_ENTROPY {
             return Err(Error::Entropy);
@@ -295,7 +246,7 @@ impl Vault {
         backup::set_epoch(bkp, 0);
         backup::set_failures(bkp, 0);
         self.bufs[0] = [0; INNER_LEN];
-        self.bufs[0][CTR_LEN..HDR_LEN].copy_from_slice(&kdf::hkdf32(entropy, DEVICE_KEY)[..]);
+        self.bufs[0][DEVICE_KEY_AT..USED].copy_from_slice(&kdf::hkdf32(entropy, DEVICE_KEY)[..]);
         let tag = ChaCha20Poly1305::new(Key::from_slice(&k[..]))
             .encrypt_in_place_detached(&Nonce::default(), &vault_aad(0), &mut self.bufs[0])
             .expect("buffer within ChaCha20-Poly1305 limits");
@@ -312,7 +263,7 @@ impl Vault {
         self.bufs.zeroize();
         self.tags.zeroize();
         self.locked_until_ms = 0;
-        self.admin_until_ms = 0;
+        self.change_until_ms = 0;
     }
 
     /// Call once after every reset. Cleans up an interrupted rotation, checks
@@ -330,8 +281,8 @@ impl Vault {
             return false;
         }
         self.locked_until_ms = now_ms.saturating_add(cfg.delay_after(backup::failures(bkp)));
-        // A reset ends any admin window: the clock restarted anyway.
-        self.admin_until_ms = 0;
+        // A reset closes the change window: the clock restarted anyway.
+        self.change_until_ms = 0;
         true
     }
 
@@ -359,15 +310,11 @@ impl Vault {
         if !self.open_into(bkp, &mut inner) {
             return None;
         }
-        Some(Status {
-            used: core::array::from_fn(|s| slot_rec(&inner, s)[S_USED] != 0),
-            failures: backup::failures(bkp),
-            epoch: backup::epoch(bkp),
-        })
+        Some(Status { pin_set: inner[USED] != 0, failures: backup::failures(bkp), epoch: backup::epoch(bkp) })
     }
 
-    /// A key that is readable without any PIN for as long as the vault is
-    /// live: made at [`Vault::init`], gone at wipe, unrelated to every seed.
+    /// A key that is readable without the PIN for as long as the vault is
+    /// live: made at [`Vault::init`], gone at wipe, unrelated to the seed.
     /// For things the device must be able to do while locked, such as
     /// recognising its own credential IDs. It protects nothing by itself.
     pub fn device_key(&self, bkp: &impl BackupStore) -> Option<Zeroizing<[u8; DEVICE_KEY_LEN]>> {
@@ -376,39 +323,27 @@ impl Vault {
             return None;
         }
         let mut key = Zeroizing::new([0u8; DEVICE_KEY_LEN]);
-        key.copy_from_slice(&inner[CTR_LEN..HDR_LEN]);
+        key.copy_from_slice(&inner[DEVICE_KEY_AT..USED]);
         Some(key)
     }
 
-    // ---- slots -------------------------------------------------------------
+    // ---- the PIN -----------------------------------------------------------
 
-    /// Changing slots needs a recent correct PIN, unless there is nothing to
-    /// protect yet. Without this, `store` would be an uncounted PIN oracle (its
-    /// duplicate-PIN check reveals whether a guess opens another slot) and
-    /// anyone with the cable could overwrite slots.
-    fn may_modify(&self, inner: &[u8; INNER_LEN], now_ms: u64) -> bool {
-        let empty = (0..SLOTS).all(|s| slot_rec(inner, s)[S_USED] == 0);
-        empty || now_ms < self.admin_until_ms
-    }
-
-    /// Seal an uploaded seed into `slot` behind `pin`.
+    /// Seal `seed` behind `pin`, replacing any PIN and seed there were.
     ///
-    /// `salt` should be fresh random bytes from the host. `memory` is Argon2
-    /// scratch (1 KiB per block; more is slower to attack) and is used for
-    /// every used slot, to make sure the PIN isn't already taken.
-    ///
-    /// Only allowed on an empty vault or within `cfg.admin_window_ms` of a
-    /// correct PIN; otherwise [`Error::Locked`], before any PIN is looked at.
+    /// Allowed when no PIN is set yet, or within `cfg.change_window_ms` of a
+    /// correct PIN; otherwise [`Error::Locked`], before the new PIN is looked
+    /// at. To change the PIN and keep the credentials, pass the seed the
+    /// correct PIN unlocked. `salt` should be fresh random bytes. `memory` is
+    /// Argon2 scratch (1 KiB per block; more is slower to attack).
     #[allow(clippy::too_many_arguments)]
-    pub fn store(
+    pub fn set_pin(
         &mut self,
         bkp: &mut impl BackupStore,
         cfg: &Config,
         memory: &mut [Block],
-        slot: usize,
         pin: &[u16],
         seed: &Seed,
-        format: &Format,
         salt: [u8; SALT_LEN],
         entropy: &[u8],
         now_ms: u64,
@@ -417,72 +352,42 @@ impl Vault {
         if !self.open_into(bkp, &mut inner) {
             return Err(Error::Dead);
         }
-        if !self.may_modify(&inner, now_ms) {
+        if inner[USED] != 0 && now_ms >= self.change_until_ms {
             return Err(Error::Locked);
         }
         if memory.len() < MIN_BLOCKS {
             return Err(Error::Kdf);
         }
-        if slot >= SLOTS {
-            return Err(Error::BadSlot);
-        }
         if pin.is_empty() || pin.len() > MAX_PIN_LEN {
             return Err(Error::BadPin);
         }
-        let fmt = format_bytes(format)?;
-        // Two slots behind one PIN would make unlocking ambiguous.
-        match find(&inner, cfg, memory, pin)? {
-            Some((s, _, _)) if s != slot => return Err(Error::PinInUse),
-            _ => {}
-        }
 
-        // Fresh nonce counter for every seal, so even a reused salt+PIN never
-        // repeats a (key, nonce) pair.
-        let ctr = u32::from_le_bytes(inner[..CTR_LEN].try_into().unwrap()).wrapping_add(1);
-        inner[..CTR_LEN].copy_from_slice(&ctr.to_le_bytes());
-
+        // A fresh nonce for every seal, so even a reused salt and PIN never
+        // repeat a (key, nonce) pair.
+        let ctr = u32::from_le_bytes(inner[CTR..CT].try_into().unwrap()).wrapping_add(1);
         let k = kdf::stretch_pin(pin, &salt, cfg.kdf, memory).map_err(|_| Error::Kdf)?;
-        let rec = slot_rec_mut(&mut inner, slot);
-        rec[S_USED] = 1;
-        rec[S_SALT..S_CTR].copy_from_slice(&salt);
-        rec[S_CTR..S_CT].copy_from_slice(&ctr.to_le_bytes());
-        rec[S_CT..S_CT + SEED_LEN].copy_from_slice(seed.bytes());
-        rec[S_CT + SEED_LEN..S_TAG].copy_from_slice(&fmt);
-        let (head, tag_out) = rec.split_at_mut(S_TAG);
+        inner[USED] = 1;
+        inner[SALT..CTR].copy_from_slice(&salt);
+        inner[CTR..CT].copy_from_slice(&ctr.to_le_bytes());
+        inner[CT..PIN_TAG].copy_from_slice(seed.bytes());
+        let (head, tag_out) = inner.split_at_mut(PIN_TAG);
         let tag = ChaCha20Poly1305::new(Key::from_slice(&k[..]))
-            .encrypt_in_place_detached(&slot_nonce(slot, &head[S_CTR..S_CT]), &slot_aad(slot), &mut head[S_CT..])
+            .encrypt_in_place_detached(&pin_nonce(&head[CTR..CT]), PIN_AAD, &mut head[CT..])
             .expect("payload within ChaCha20-Poly1305 limits");
         tag_out.copy_from_slice(&tag);
         drop(k);
 
         self.seal_next(bkp, &inner, entropy);
+        // The new PIN has to be entered before it can be changed again.
+        self.change_until_ms = 0;
         Ok(())
     }
 
-    /// Same admin-window rule as [`Vault::store`].
-    pub fn clear_slot(
-        &mut self,
-        bkp: &mut impl BackupStore,
-        slot: usize,
-        entropy: &[u8],
-        now_ms: u64,
-    ) -> Result<(), Error> {
-        let mut inner = blank();
-        if !self.open_into(bkp, &mut inner) {
-            return Err(Error::Dead);
-        }
-        if !self.may_modify(&inner, now_ms) {
-            return Err(Error::Locked);
-        }
-        if slot >= SLOTS {
-            return Err(Error::BadSlot);
-        }
-        slot_rec_mut(&mut inner, slot).zeroize();
-        self.seal_next(bkp, &inner, entropy);
-        Ok(())
-    }
-
-    /// Try a PIN. `now_ms` is a monotonic clock in ms.
+    /// Check a PIN. Every call counts as a failure until proven otherwise:
+    /// the counter is bumped in the backup registers before the PIN is
+    /// looked at, so pulling the power mid-check can't skip it. Too many in
+    /// a row wipes everything. A correct PIN resets the count and opens the
+    /// change window.
     pub fn attempt(
         &mut self,
         bkp: &mut impl BackupStore,
@@ -521,23 +426,23 @@ impl Vault {
             self.wipe(bkp);
             return Attempt::Wiped;
         }
-        let hit = find(&inner, cfg, memory, pin).ok().flatten();
+        let hit = check(&inner, cfg, memory, pin);
         inner.zeroize();
 
         match hit {
-            Some((slot, seed, format)) => {
+            Some(seed) => {
                 backup::set_failures(bkp, 0);
                 self.locked_until_ms = 0;
-                self.admin_until_ms = now_ms.saturating_add(cfg.admin_window_ms);
-                Attempt::Unlocked { slot, seed, format }
+                self.change_until_ms = now_ms.saturating_add(cfg.change_window_ms);
+                Attempt::Unlocked(seed)
             }
             None if failures >= cfg.max_failures => {
                 self.wipe(bkp);
                 Attempt::Wiped
             }
             None => {
-                // A wrong PIN closes any open admin window.
-                self.admin_until_ms = 0;
+                // A wrong PIN closes any open change window.
+                self.change_until_ms = 0;
                 let delay = cfg.delay_after(failures);
                 self.locked_until_ms = now_ms.saturating_add(delay);
                 Attempt::Wrong { attempts_left: cfg.max_failures - failures, retry_in_ms: delay }
@@ -552,41 +457,24 @@ impl Default for Vault {
     }
 }
 
-/// Check `pin` against every used slot (always all of them, so timing doesn't
-/// say which one matched). Returns the first match.
-fn find(
-    inner: &[u8; INNER_LEN],
-    cfg: &Config,
-    memory: &mut [Block],
-    pin: &[u16],
-) -> Result<Option<(usize, Seed, Format)>, Error> {
-    if pin.is_empty() || pin.len() > MAX_PIN_LEN {
-        return Ok(None);
+/// The seed, if `pin` opens the PIN record.
+fn check(inner: &[u8; INNER_LEN], cfg: &Config, memory: &mut [Block], pin: &[u16]) -> Option<Seed> {
+    if inner[USED] == 0 {
+        return None;
     }
-    let mut found = None;
-    for slot in 0..SLOTS {
-        let rec = slot_rec(inner, slot);
-        if rec[S_USED] == 0 {
-            continue;
-        }
-        let salt: [u8; SALT_LEN] = rec[S_SALT..S_CTR].try_into().unwrap();
-        let k = kdf::stretch_pin(pin, &salt, cfg.kdf, memory).map_err(|_| Error::Kdf)?;
-        let mut payload = Zeroizing::new([0u8; PAYLOAD_LEN]);
-        payload.copy_from_slice(&rec[S_CT..S_TAG]);
-        let ok = ChaCha20Poly1305::new(Key::from_slice(&k[..]))
-            .decrypt_in_place_detached(
-                &slot_nonce(slot, &rec[S_CTR..S_CT]),
-                &slot_aad(slot),
-                &mut payload[..],
-                Tag::from_slice(&rec[S_TAG..]),
-            )
-            .is_ok();
-        if ok && found.is_none() {
-            let seed = Seed::from_bytes(payload[..SEED_LEN].try_into().unwrap());
-            found = Some((slot, seed, format_from(&payload[SEED_LEN..])));
-        }
-    }
-    Ok(found)
+    let salt: [u8; SALT_LEN] = inner[SALT..CTR].try_into().unwrap();
+    let k = kdf::stretch_pin(pin, &salt, cfg.kdf, memory).ok()?;
+    let mut seed = Zeroizing::new([0u8; SEED_LEN]);
+    seed.copy_from_slice(&inner[CT..PIN_TAG]);
+    ChaCha20Poly1305::new(Key::from_slice(&k[..]))
+        .decrypt_in_place_detached(
+            &pin_nonce(&inner[CTR..CT]),
+            PIN_AAD,
+            &mut seed[..],
+            Tag::from_slice(&inner[PIN_TAG..]),
+        )
+        .ok()?;
+    Some(Seed::from_bytes(*seed))
 }
 
 #[cfg(test)]
@@ -599,10 +487,10 @@ mod tests {
         max_failures: 3,
         base_delay_ms: 1000,
         max_delay_ms: 3000,
-        admin_window_ms: 60_000,
+        change_window_ms: 60_000,
         kdf: KdfParams { passes: 1 },
     };
-    const F: Format = Format { charset: Charset::Alnum, length: 20 };
+    const PIN: &[u16] = &[5, 5];
 
     fn mem() -> [Block; 8] {
         [Block::default(); 8]
@@ -616,31 +504,24 @@ mod tests {
         let mut v = Vault::new();
         let mut b = MemBackup::default();
         v.init(&mut b, b"host randomness, at least 32 bytes of it!").unwrap();
-        // First slot goes into an empty vault: allowed without a PIN.
-        v.store(&mut b, &C, &mut mem(), 0, &[100, 64, 116], &seed(1), &F, [1; 16], b"", 0).unwrap();
-        // From now on slot changes need a recent correct PIN.
-        unlocked(v.attempt(&mut b, &C, &mut mem(), &[100, 64, 116], 0));
-        v.store(
-            &mut b,
-            &C,
-            &mut mem(),
-            3,
-            &[5, 5],
-            &seed(2),
-            &Format { charset: Charset::Hex, length: 64 },
-            [2; 16],
-            b"",
-            0,
-        )
-        .unwrap();
+        // The first PIN goes into an empty vault: allowed without one.
+        v.set_pin(&mut b, &C, &mut mem(), PIN, &seed(2), [2; 16], b"", 0).unwrap();
         (v, b)
     }
 
-    fn unlocked(a: Attempt) -> (usize, Seed, Format) {
+    fn unlocked(a: Attempt) -> Seed {
         match a {
-            Attempt::Unlocked { slot, seed, format } => (slot, seed, format),
+            Attempt::Unlocked(seed) => seed,
             a => panic!("{a:?}"),
         }
+    }
+
+    #[test]
+    fn unlocks_with_the_pin_only() {
+        let (mut v, mut b) = setup();
+        assert_eq!(unlocked(v.attempt(&mut b, &C, &mut mem(), PIN, 0)).bytes(), &[2; 32]);
+        // The length prefix keeps [5, 5] and [5, 5, 0] apart.
+        assert!(matches!(v.attempt(&mut b, &C, &mut mem(), &[5, 5, 0], 0), Attempt::Wrong { .. }));
     }
 
     #[test]
@@ -648,7 +529,9 @@ mod tests {
         let (mut v, mut b) = setup();
         let key = v.device_key(&b).unwrap();
         assert_ne!(*key, [0; 32]);
-        // Unchanged by slot changes, wrong PINs and rotation.
+        // Unchanged by PIN changes, wrong PINs and rotation.
+        unlocked(v.attempt(&mut b, &C, &mut mem(), PIN, 0));
+        v.set_pin(&mut b, &C, &mut mem(), &[7], &seed(2), [3; 16], b"", 0).unwrap();
         assert!(matches!(v.attempt(&mut b, &C, &mut mem(), &[9], 0), Attempt::Wrong { .. }));
         assert!(v.rotate(&mut b, b"noise"));
         assert_eq!(*v.device_key(&b).unwrap(), *key);
@@ -661,23 +544,11 @@ mod tests {
     }
 
     #[test]
-    fn unlocks_the_right_slot() {
-        let (mut v, mut b) = setup();
-        let (slot, s, f) = unlocked(v.attempt(&mut b, &C, &mut mem(), &[5, 5], 0));
-        assert_eq!((slot, s.bytes(), f.length), (3, &[2; 32], 64));
-        let (slot, s, f) = unlocked(v.attempt(&mut b, &C, &mut mem(), &[100, 64, 116], 0));
-        assert_eq!((slot, s.bytes(), f.length), (0, &[1; 32], 20));
-        assert!(matches!(f.charset, Charset::Alnum));
-    }
-
-    #[test]
     fn nothing_readable_in_sram() {
         let (v, _) = setup();
         let raw: &[u8] =
             unsafe { core::slice::from_raw_parts(&v as *const Vault as *const u8, core::mem::size_of::<Vault>()) };
-        for pat in [[1u8; 8], [2u8; 8]] {
-            assert!(!raw.windows(8).any(|w| w == pat));
-        }
+        assert!(!raw.windows(8).any(|w| w == [2u8; 8]));
     }
 
     #[test]
@@ -686,7 +557,7 @@ mod tests {
         // Lose the backup registers (tamper pin): SRAM can't be opened.
         backup::wipe(&mut b);
         assert!(v.status(&b).is_none());
-        assert!(matches!(v.attempt(&mut b, &C, &mut mem(), &[5, 5], 0), Attempt::Wiped));
+        assert!(matches!(v.attempt(&mut b, &C, &mut mem(), PIN, 0), Attempt::Wiped));
     }
 
     #[test]
@@ -697,7 +568,7 @@ mod tests {
             Attempt::Wrong { attempts_left: 2, retry_in_ms: 1000 }
         ));
         // Locked out: not checked, not counted, even with the right PIN.
-        assert!(matches!(v.attempt(&mut b, &C, &mut mem(), &[5, 5], 500), Attempt::TooSoon { retry_in_ms: 500 }));
+        assert!(matches!(v.attempt(&mut b, &C, &mut mem(), PIN, 500), Attempt::TooSoon { retry_in_ms: 500 }));
         assert_eq!(v.status(&b).unwrap().failures, 1);
         assert!(matches!(
             v.attempt(&mut b, &C, &mut mem(), &[2], 1000),
@@ -706,8 +577,8 @@ mod tests {
         assert!(matches!(v.attempt(&mut b, &C, &mut mem(), &[3], 3000), Attempt::Wiped));
         assert!(!v.is_live(&b));
         assert!(b.0.iter().all(|&w| w == 0));
-        assert!(matches!(v.attempt(&mut b, &C, &mut mem(), &[5, 5], 10_000), Attempt::Wiped));
-        assert_eq!(v.clear_slot(&mut b, 0, b"", 0), Err(Error::Dead));
+        assert!(matches!(v.attempt(&mut b, &C, &mut mem(), PIN, 10_000), Attempt::Wiped));
+        assert_eq!(v.set_pin(&mut b, &C, &mut mem(), PIN, &seed(1), [0; 16], b"", 0), Err(Error::Dead));
     }
 
     #[test]
@@ -715,20 +586,19 @@ mod tests {
         let (mut v, mut b) = setup();
         v.attempt(&mut b, &C, &mut mem(), &[1], 0);
         v.attempt(&mut b, &C, &mut mem(), &[2], 1000);
-        unlocked(v.attempt(&mut b, &C, &mut mem(), &[5, 5], 3000));
+        unlocked(v.attempt(&mut b, &C, &mut mem(), PIN, 3000));
         assert_eq!(v.status(&b).unwrap().failures, 0);
     }
 
     #[test]
     fn reset_mid_check_still_counts() {
         let (mut v, mut b) = setup();
-        // Simulate "counter bumped, then reset before the result": the bump
-        // happens first, so just check it's there after a wrong attempt and a
-        // reboot restarts the lockout.
+        // The bump happens before the check, so after a wrong attempt and a
+        // reboot the lockout starts over.
         v.attempt(&mut b, &C, &mut mem(), &[1], 0);
         assert!(v.on_boot(&mut b, &C, 0));
-        assert!(matches!(v.attempt(&mut b, &C, &mut mem(), &[5, 5], 10), Attempt::TooSoon { .. }));
-        unlocked(v.attempt(&mut b, &C, &mut mem(), &[5, 5], 1000));
+        assert!(matches!(v.attempt(&mut b, &C, &mut mem(), PIN, 10), Attempt::TooSoon { .. }));
+        unlocked(v.attempt(&mut b, &C, &mut mem(), PIN, 1000));
     }
 
     #[test]
@@ -736,22 +606,22 @@ mod tests {
         let (mut v, mut b) = setup();
         b.0[18] = 0; // failures
         b.0[19] = 0; // check word now disagrees
-        assert!(matches!(v.attempt(&mut b, &C, &mut mem(), &[5, 5], 0), Attempt::Wiped));
+        assert!(matches!(v.attempt(&mut b, &C, &mut mem(), PIN, 0), Attempt::Wiped));
     }
 
     #[test]
     fn rotation_changes_every_byte_and_keeps_data() {
         let (mut v, mut b) = setup();
         let e0 = b.0[17];
-        let before = (v.bufs, b.0);
+        let before = v.bufs;
         assert!(v.rotate(&mut b, b"adc noise"));
         assert_eq!(b.0[17], e0 + 1);
         // The live buffer moved and the old one is gone.
         assert!(v.bufs[(e0 & 1) as usize].iter().all(|&x| x == 0));
         let live = v.bufs[((e0 + 1) & 1) as usize];
-        let differing = live.iter().zip(before.0[(e0 & 1) as usize].iter()).filter(|(a, b)| a != b).count();
+        let differing = live.iter().zip(before[(e0 & 1) as usize].iter()).filter(|(a, b)| a != b).count();
         assert!(differing > INNER_LEN * 9 / 10);
-        unlocked(v.attempt(&mut b, &C, &mut mem(), &[5, 5], 0));
+        unlocked(v.attempt(&mut b, &C, &mut mem(), PIN, 0));
     }
 
     #[test]
@@ -768,96 +638,84 @@ mod tests {
         assert!(v.on_boot(&mut b, &C, 0));
         assert!(v.bufs[next].iter().all(|&x| x == 0));
         assert!((if next == 0 { 1..9 } else { 9..17 }).all(|w| b.0[w] == 0));
-        unlocked(v.attempt(&mut b, &C, &mut mem(), &[5, 5], 0));
+        unlocked(v.attempt(&mut b, &C, &mut mem(), PIN, 0));
     }
 
     #[test]
     fn tampered_sram_wipes() {
         let (mut v, mut b) = setup();
         let i = (b.0[17] & 1) as usize;
-        v.bufs[i][100] ^= 1;
+        v.bufs[i][50] ^= 1;
         assert!(!v.on_boot(&mut b, &C, 0));
         assert!(!v.is_live(&b));
     }
 
     #[test]
-    fn store_rules() {
+    fn changing_the_pin_needs_the_old_one_first() {
         let (mut v, mut b) = setup();
-        let s = seed(9);
-        assert_eq!(v.store(&mut b, &C, &mut mem(), SLOTS, &[1], &s, &F, [0; 16], b"", 0), Err(Error::BadSlot));
-        assert_eq!(v.store(&mut b, &C, &mut mem(), 1, &[], &s, &F, [0; 16], b"", 0), Err(Error::BadPin));
-        assert_eq!(v.store(&mut b, &C, &mut mem(), 1, &[5, 5], &s, &F, [9; 16], b"", 0), Err(Error::PinInUse));
-        let bad = Format { charset: Charset::Hex, length: 0 };
-        assert_eq!(v.store(&mut b, &C, &mut mem(), 1, &[7], &s, &bad, [9; 16], b"", 0), Err(Error::BadFormat));
-        // Re-keying a slot with its own PIN is fine, length prefix keeps [5,5,0] apart.
-        v.store(&mut b, &C, &mut mem(), 3, &[5, 5], &seed(7), &F, [9; 16], b"", 0).unwrap();
-        v.store(&mut b, &C, &mut mem(), 1, &[5, 5, 0], &s, &F, [9; 16], b"", 0).unwrap();
-        assert_eq!(v.status(&b).unwrap().used, [true, true, false, true, false, false, false, false]);
-        v.clear_slot(&mut b, 3, b"", 0).unwrap();
-        assert!(matches!(v.attempt(&mut b, &C, &mut mem(), &[5, 5], 0), Attempt::Wrong { .. }));
+        let late = C.change_window_ms + 1;
+        // Refused before the new PIN is even looked at: no PIN oracle, no
+        // overwriting without the PIN.
+        for guess in 0..20u16 {
+            let r = v.set_pin(&mut b, &C, &mut mem(), &[guess], &seed(0), [2; 16], b"", late);
+            assert_eq!(r, Err(Error::Locked));
+        }
+        assert_eq!(v.status(&b).unwrap().failures, 0);
+
+        let s = unlocked(v.attempt(&mut b, &C, &mut mem(), PIN, late));
+        v.set_pin(&mut b, &C, &mut mem(), &[7], &s, [9; 16], b"", late).unwrap();
+        assert!(matches!(v.attempt(&mut b, &C, &mut mem(), PIN, late), Attempt::Wrong { .. }));
+        assert_eq!(unlocked(v.attempt(&mut b, &C, &mut mem(), &[7], late + 1000)).bytes(), &[2; 32]);
+
+        // The window closes on a wrong PIN, on a reset, and after one change.
+        v.set_pin(&mut b, &C, &mut mem(), &[8], &s, [9; 16], b"", late + 1000).unwrap();
+        assert_eq!(v.set_pin(&mut b, &C, &mut mem(), &[9], &s, [9; 16], b"", late + 1000), Err(Error::Locked));
+        unlocked(v.attempt(&mut b, &C, &mut mem(), &[8], late + 1000));
+        assert!(matches!(v.attempt(&mut b, &C, &mut mem(), &[1], late + 1000), Attempt::Wrong { .. }));
+        assert_eq!(v.set_pin(&mut b, &C, &mut mem(), &[9], &s, [9; 16], b"", late + 2000), Err(Error::Locked));
+        unlocked(v.attempt(&mut b, &C, &mut mem(), &[8], late + 2000));
+        assert!(v.on_boot(&mut b, &C, 0));
+        assert_eq!(v.set_pin(&mut b, &C, &mut mem(), &[9], &s, [9; 16], b"", 0), Err(Error::Locked));
     }
 
     #[test]
-    fn slot_seal_known_answer() {
-        // tools/kat.py seal_slot([5,5], 02*16, slot 3, ctr 1, seed 02*32, hex, 64, m=8, t=1)
+    fn set_pin_rules() {
         let mut v = Vault::new();
         let mut b = MemBackup::default();
         v.init(&mut b, &[7; 32]).unwrap();
-        let f = Format { charset: Charset::Hex, length: 64 };
-        v.store(&mut b, &C, &mut mem(), 3, &[5, 5], &seed(2), &f, [2; 16], b"", 0).unwrap();
+        assert!(!v.status(&b).unwrap().pin_set);
+        assert_eq!(v.set_pin(&mut b, &C, &mut mem(), &[], &seed(1), [0; 16], b"", 0), Err(Error::BadPin));
+        assert_eq!(v.set_pin(&mut b, &C, &mut mem(), &[1; 33], &seed(1), [0; 16], b"", 0), Err(Error::BadPin));
+        let mut small = [Block::default(); 4];
+        assert_eq!(v.set_pin(&mut b, &C, &mut small, &[1], &seed(1), [0; 16], b"", 0), Err(Error::Kdf));
+        v.set_pin(&mut b, &C, &mut mem(), &[1], &seed(1), [0; 16], b"", 0).unwrap();
+        assert!(v.status(&b).unwrap().pin_set);
+    }
+
+    #[test]
+    fn pin_seal_known_answer() {
+        // tools/kat.py seal_pin([5,5], salt 02*16, ctr 1, seed 02*32, m=8, t=1)
+        let mut v = Vault::new();
+        let mut b = MemBackup::default();
+        v.init(&mut b, &[7; 32]).unwrap();
+        v.set_pin(&mut b, &C, &mut mem(), PIN, &seed(2), [2; 16], b"", 0).unwrap();
         let mut inner = blank();
         assert!(v.open_into(&b, &mut inner));
-        let hex: String = slot_rec(&inner, 3)[S_CT..].iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(
-            hex,
-            "52b9a3cb9e2532b9cf49141b2ce462dc8af311f46f50b0ada83672888df07612cbb01ba8c9cc602acbdcca238f13b1a3a6b2"
-        );
+        let hex: String = inner[CT..].iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, KAT_PIN_SEAL);
     }
+
+    // Same value as "pin seal" in tools/kat.py.
+    const KAT_PIN_SEAL: &str =
+        "b9a32aaa267fa64b57ed0b03ca2fdc762758727a9c8252f5277991b95240141d4954587cb96e58f804782e29d4128eed";
 
     #[test]
     fn misuse_is_not_counted() {
         let (mut v, mut b) = setup();
         let mut small = [Block::default(); 4];
-        assert!(matches!(v.attempt(&mut b, &C, &mut small, &[5, 5], 0), Attempt::Misconfigured));
+        assert!(matches!(v.attempt(&mut b, &C, &mut small, PIN, 0), Attempt::Misconfigured));
         assert_eq!(v.status(&b).unwrap().failures, 0);
         assert_eq!(Vault::new().init(&mut MemBackup::default(), &[0; 31]), Err(Error::Entropy));
-    }
-
-    #[test]
-    fn slot_changes_need_recent_unlock() {
-        let (mut v, mut b) = setup();
-        let late = C.admin_window_ms + 1;
-        let s = seed(9);
-        assert_eq!(v.store(&mut b, &C, &mut mem(), 1, &[7], &s, &F, [9; 16], b"", late), Err(Error::Locked));
-        assert_eq!(v.clear_slot(&mut b, 0, b"", late), Err(Error::Locked));
-        unlocked(v.attempt(&mut b, &C, &mut mem(), &[5, 5], late));
-        v.store(&mut b, &C, &mut mem(), 1, &[7], &s, &F, [9; 16], b"", late).unwrap();
-        // A wrong PIN slams the window shut.
-        assert!(matches!(v.attempt(&mut b, &C, &mut mem(), &[1], late), Attempt::Wrong { .. }));
-        assert_eq!(v.clear_slot(&mut b, 1, b"", late), Err(Error::Locked));
-    }
-
-    #[test]
-    fn reset_closes_admin_window() {
-        let (mut v, mut b) = setup();
-        assert!(v.on_boot(&mut b, &C, 0));
-        assert_eq!(v.clear_slot(&mut b, 0, b"", 0), Err(Error::Locked));
-    }
-
-    #[test]
-    fn store_is_not_a_pin_oracle() {
-        // Regression for SW-01: probing PINs through store() used to reveal the
-        // valid one via PinInUse, uncounted. Without a recent unlock every probe
-        // is refused before any PIN is looked at.
-        let (mut v, mut b) = setup();
-        let late = C.admin_window_ms + 1;
-        for guess in 0..20u16 {
-            let r = v.store(&mut b, &C, &mut mem(), 7, &[guess], &seed(0), &F, [2; 16], b"", late);
-            assert_eq!(r, Err(Error::Locked));
-        }
-        let r = v.store(&mut b, &C, &mut mem(), 7, &[5, 5], &seed(0), &F, [2; 16], b"", late);
-        assert_eq!(r, Err(Error::Locked), "the real PIN looks exactly like a wrong one");
-        assert_eq!(v.status(&b).unwrap().failures, 0);
     }
 
     #[test]
@@ -865,8 +723,7 @@ mod tests {
         let mut v = Vault::new();
         let mut b = MemBackup::default();
         assert!(!v.on_boot(&mut b, &C, 0));
-        let s = seed(1);
-        assert_eq!(v.store(&mut b, &C, &mut mem(), 0, &[1], &s, &F, [0; 16], b"", 0), Err(Error::Dead));
+        assert_eq!(v.set_pin(&mut b, &C, &mut mem(), &[1], &seed(1), [0; 16], b"", 0), Err(Error::Dead));
         assert!(matches!(v.attempt(&mut b, &C, &mut mem(), &[1], 0), Attempt::Wiped));
     }
 }

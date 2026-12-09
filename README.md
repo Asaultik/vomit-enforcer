@@ -1,14 +1,12 @@
 # vomit-enforcer
 
-A pathetic attempt at an STM32-based security key that, once you authenticate,
-derives a secret and hands it to the machine being unlocked. Several secrets
-behind several PINs, always-powered anti-tamper, and losing power means the
-secrets are gone.
+A pathetic attempt at an STM32-based FIDO2 security key built to resist a
+lab: its one secret lives only in battery-backed RAM, under always-powered
+anti-tamper, and losing power means the secret is gone.
 
-It started as a keyboard emulator that types passphrases. It now speaks FIDO2,
-so `systemd-cryptenroll`, OpenSSH and browsers can use it as they would a
-YubiKey. Typed passphrases remain a planned fallback for things FIDO2 does not
-reach (BIOS prompts, GRUB).
+`systemd-cryptenroll`, OpenSSH and browsers use it as they would a YubiKey:
+one PIN, and a separate key for every site or disk, all derived from the one
+secret.
 
 > /!\ AI SLOP AHEAD. Work in progress, built up piece by piece. Read the code
 > before trusting it with anything.
@@ -69,25 +67,26 @@ tested without a board.
 
 * CTAP 2.0, PIN protocol 1, ES256 credentials, the `hmac-secret` extension
   (which is what `systemd-cryptenroll` builds a disk key from). No U2F.
-* **Nothing works without the PIN.** A credential's key is derived from the
-  vault slot that the PIN unlocks, and that seed is only held in RAM for 60
+* **One PIN.** Nothing works without it. A credential's key is derived from
+  the seed that the PIN unlocks, and that seed is only held in RAM for 60
   seconds after a correct PIN. The device says so up front (`alwaysUv`).
-* **Nothing is stored per credential.** A credential ID is a random nonce plus
-  two tags; the private key is re-derived from the seed, the site and the nonce
+* **Nothing is stored per credential.** A credential ID is a flags byte, a
+  random nonce and two tags; the private key is re-derived from the seed, the site and the nonce
   ([`cred.rs`](vomit-ctap/src/cred.rs)). So there are no "resident" keys, and
   wiping the seed kills every credential at once.
 * **While locked it answers one question:** "is this credential ID yours?",
   yes or no, with no signature. `systemd-cryptsetup` asks this before it asks
   for the PIN and gives up without an answer. The answer comes from a device
-  key that is unrelated to the seeds, so it does not say which PIN a
-  credential belongs to. Anyone with the cable can ask.
+  key that is unrelated to the seed. Anyone with the cable can ask.
 * **The disk secret (`hmac-secret`) always needs a touch,** even with the PIN.
 * Wrong PINs go through the vault: counted before they are checked, a growing
   lockout after each, and a full wipe after eight in a row.
 * A touch means the KEY button on the core board. A button already held down
   does not count.
-* One PIN and one slot for now. The vault has eight; using the rest over FIDO2
-  is not designed yet.
+* **Room for per-credential policy.** The flags byte in a credential ID is
+  covered by its tags and mixed into its keys. Only 0 ("PIN and touch") exists
+  now; IDs with other values are refused. Host attestation (below) would be a
+  flag.
 
 ## Try it on a PC
 
@@ -218,20 +217,20 @@ order.
 | What | Where | Survives reset | Survives power loss | Wiped by |
 | --- | --- | --- | --- | --- |
 | Master keys A/B, epoch, failure counter | RTC backup registers (80 B) | yes | on VBAT only | tamper pin **in hardware**, firmware |
-| Vault: 8 slots, sealed twice | SRAM the startup code leaves alone | yes | no | firmware |
+| Vault: the seed behind the PIN, sealed twice | SRAM the startup code leaves alone | yes | no | firmware |
 | Unlocked seed | RAM, for at most 60 s after a correct PIN | no | no | timeout, wrong PIN, reset |
 
 ### Two layers
 
 ```text
-per slot     k_pin = Argon2id(pin, salt)
-             slot  = ChaCha20-Poly1305(k_pin, nonce = slot || seal_counter, seed || format)
+inner        k_pin = Argon2id(pin, salt)
+             seed  = ChaCha20-Poly1305(k_pin, nonce = seal_counter, seed)
 
 whole vault  k_e   = master key for epoch e, in the backup registers
-             vault = ChaCha20-Poly1305(k_e, all slots)
+             vault = ChaCha20-Poly1305(k_e, device key || sealed seed)
 ```
 
-* **SRAM without the backup registers is noise.** Even the PIN tags are
+* **SRAM without the backup registers is noise.** Even the PIN tag is
   encrypted under the master key, so a RAM dump alone can't be brute-forced.
 * **Wrong PINs are counted before they're checked**, in the backup
   registers. A reset can't skip the count or roll it back, and the lockout
@@ -243,7 +242,7 @@ whole vault  k_e   = master key for epoch e, in the backup registers
   bit sits still long enough to burn into the RAM.
 * **Anything inconsistent wipes:** a bad vault tag, or a failure counter that
   disagrees with its check word.
-* **Changing slots needs a recent correct PIN**, or an empty vault.
+* **Changing the PIN needs the old one**, entered within the last minute.
 * Known-answer tests pin every derivation against
   [`tools/kat.py`](tools/kat.py).
 
@@ -274,19 +273,17 @@ These are understood and not yet dealt with.
 
 ## Open decisions
 
-1. **More than one PIN over FIDO2:** the vault has eight slots; how to
-   provision the others is undecided.
-2. **Duress PIN:** none for now.
-3. **Uploading your own seed** instead of a device-generated one.
-4. **Cold-boot threshold** for the thermal sensor: needs measuring.
+1. **Duress PIN:** none for now.
+2. **Cold-boot threshold** for the thermal sensor: needs measuring.
 
 ## To do: the host may be tampered with (important)
 
 The device cannot tell whether the machine it unlocks has been tampered with.
 Planned, not designed in detail yet:
 
-* **Disk unlock: TPM quote attestation.** The device sends a nonce; the
-  initrd returns a TPM2 quote over PCR 7 signed by an attestation key
+* **Disk unlock: TPM quote attestation.** Not built; the credential flags
+  byte leaves room for it. The device sends a nonce; the unlock helper in the
+  initrd (not the bootloader) asks the TPM to sign it and returns a TPM2 quote over PCR 7 signed by an attestation key
   enrolled earlier; the core verifies the P-256 signature, nonce and PCR
   value before releasing the secret. PCR 7 only: with lanzaboote and your
   own Secure Boot keys it stays the same across rebuilds and still means
@@ -294,13 +291,16 @@ Planned, not designed in detail yet:
   which would mean re-enrolling each time. PCR 7 changes on a dbx update or
   a key change; those need a re-enrol path. The nonce should also cover the
   host's PIN-protocol key, so the attested host is the one that receives
-  the secret. Proves the boot chain, not that nothing got in after boot. Needs a host-side helper and a way to
-  carry it over FIDO2 (or beside it).
+  the secret. Proves the boot chain, not that nothing got in after boot.
+  Needs a LUKS2 token plugin on the host and a vendor CTAP command to carry
+  the quote. With Microsoft's third-party key in db, an old signed bootloader
+  can reproduce PCR 7; enrolling option ROM hashes instead
+  (`sbctl enroll-keys --tpm-eventlog`) closes that.
 * **Signing: trusted display and confirm on the device**, so the host cannot
   show one thing and sign another.
 * **Login:** FIDO2 origin binding already covers it.
-* **A policy per secret** (attestation + touch, touch only, ...), decided
-  early because it shapes the slot format.
+* **A policy per credential** (attestation + touch, touch only, ...): the
+  flags byte in the credential ID.
 
 ## License
 
