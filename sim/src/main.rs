@@ -53,7 +53,7 @@ fn options() -> Options {
         cfg: Config {
             max_failures: 8,
             base_delay_ms: 1_000,
-            max_delay_ms: 5 * 60_000,
+            max_delay_ms: 30_000, // at most vomit_ctap::authenticator::MAX_PIN_WAIT_MS
             change_window_ms: 60_000,
             kdf: KdfParams { passes: 3 },
         },

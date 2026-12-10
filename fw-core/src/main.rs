@@ -26,15 +26,15 @@ use core::mem::MaybeUninit;
 use core::ptr::addr_of_mut;
 
 use cortex_m::peripheral::syst::SystClkSource;
-use cortex_m::peripheral::DWT;
-use cortex_m_rt::{entry, exception};
+use cortex_m::peripheral::{DWT, SCB};
+use cortex_m_rt::{entry, exception, ExceptionFrame};
+use defmt_rtt as _;
 use embassy_stm32::adc::{Adc, SampleTime};
 use embassy_stm32::gpio::{Input, Level, Output, Pull, Speed};
 use embassy_stm32::usart::{self, BufferedUart, BufferedUartRx, BufferedUartTx};
 use embassy_stm32::{bind_interrupts, pac, peripherals, rcc, Peri};
 use embassy_time::Instant;
 use sha2::{Digest, Sha256};
-use {defmt_rtt as _, panic_probe as _};
 
 use vomit_core::backup::BackupStore;
 use vomit_core::kdf::{Block, KdfParams};
@@ -51,7 +51,7 @@ const ARGON_BLOCKS: usize = 64;
 const CFG: Config = Config {
     max_failures: 8,
     base_delay_ms: 1_000,
-    max_delay_ms: 5 * 60_000,
+    max_delay_ms: 30_000, // at most vomit_ctap::authenticator::MAX_PIN_WAIT_MS
     change_window_ms: 60_000,
     kdf: KdfParams { passes: 3 },
 };
@@ -266,3 +266,19 @@ fn main() -> ! {
 
 #[exception]
 fn SysTick() {}
+
+// A panic or a fault must not leave the chip halted with an unlocked seed in
+// RAM. Reset instead: the vault and its failure counter survive, the session
+// does not, and the startup code paints over the stack.
+
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    defmt::error!("panic: {}", defmt::Display2Format(info));
+    SCB::sys_reset()
+}
+
+#[exception]
+unsafe fn HardFault(_: &ExceptionFrame) -> ! {
+    defmt::error!("hard fault");
+    SCB::sys_reset()
+}

@@ -31,8 +31,32 @@ pub const AAGUID: [u8; 16] = *b"vomit-enforcer\x00\x01";
 pub const MAX_MSG: usize = vomit_link::frame::MAX_PAYLOAD;
 /// How long after a correct PIN the unlocked seed stays in RAM.
 pub const TOKEN_TTL_MS: u64 = 60_000;
+/// A PIN that arrives during the lockout after a wrong one is held until the
+/// lockout ends, up to this long, then checked. Keep `Config::max_delay_ms`
+/// at or below it: hosts answer "PIN blocked" with "remove and reinsert the
+/// token", and unplugging this device wipes it.
+pub const MAX_PIN_WAIT_MS: u64 = 30_000;
 
 const MIN_PIN_LEN: usize = 4;
+
+/// The first byte of every request.
+mod command {
+    pub const MAKE_CREDENTIAL: u8 = 0x01;
+    pub const GET_ASSERTION: u8 = 0x02;
+    pub const GET_INFO: u8 = 0x04;
+    pub const CLIENT_PIN: u8 = 0x06;
+    pub const RESET: u8 = 0x07;
+    pub const GET_NEXT_ASSERTION: u8 = 0x08;
+}
+
+/// authenticatorClientPIN's subcommands.
+mod pin_command {
+    pub const GET_RETRIES: u64 = 1;
+    pub const GET_KEY_AGREEMENT: u64 = 2;
+    pub const SET_PIN: u64 = 3;
+    pub const CHANGE_PIN: u64 = 4;
+    pub const GET_PIN_TOKEN: u64 = 5;
+}
 
 // Authenticator data flags.
 const FLAG_UP: u8 = 0x01;
@@ -56,6 +80,9 @@ pub trait Platform {
     /// A clock that only goes forward.
     fn now_ms(&mut self) -> u64;
     fn random(&mut self, out: &mut [u8]);
+    /// Wait this long, keeping the host informed. False if the host
+    /// cancelled the request meanwhile.
+    fn wait_ms(&mut self, ms: u64) -> bool;
     /// Block until the user touches the device, the host cancels, or it
     /// takes too long.
     fn user_presence(&mut self) -> Presence;
@@ -91,14 +118,16 @@ impl<'v, B: BackupStore> Authenticator<'v, B> {
         self.tick(p.now_ms());
         let result = match request.split_first() {
             None => Err(INVALID_LENGTH),
-            Some((0x01, body)) => self.make_credential(p, body, body_out),
-            Some((0x02, body)) => self.get_assertion(p, body, body_out),
-            Some((0x04, _)) => self.get_info(body_out),
-            Some((0x06, body)) => self.client_pin(p, memory, body, body_out),
-            Some((0x07, _)) => self.reset(p),
-            // getNextAssertion: there is never a second assertion.
-            Some((0x08, _)) => Err(NOT_ALLOWED),
-            Some(_) => Err(INVALID_COMMAND),
+            Some((&command, body)) => match command {
+                command::MAKE_CREDENTIAL => self.make_credential(p, body, body_out),
+                command::GET_ASSERTION => self.get_assertion(p, body, body_out),
+                command::GET_INFO => self.get_info(body_out),
+                command::CLIENT_PIN => self.client_pin(p, memory, body, body_out),
+                command::RESET => self.reset(p),
+                // There is never a second assertion.
+                command::GET_NEXT_ASSERTION => Err(NOT_ALLOWED),
+                _ => Err(INVALID_COMMAND),
+            },
         };
         match result {
             Ok(n) => {
@@ -201,32 +230,27 @@ impl<'v, B: BackupStore> Authenticator<'v, B> {
         }
         let mut w = Writer::new(out);
         match subcommand.ok_or(MISSING_PARAMETER)? {
-            // getRetries
-            1 => {
+            pin_command::GET_RETRIES => {
                 w.map(1);
                 w.uint(3);
                 w.uint(self.retries());
             }
-            // getKeyAgreement
-            2 => {
+            pin_command::GET_KEY_AGREEMENT => {
                 w.map(1);
                 w.uint(1);
                 write_cose_key(&mut w, ECDH_ES_HKDF_256, &self.key_agreement.x, &self.key_agreement.y);
             }
-            // setPIN
-            3 => {
+            pin_command::SET_PIN => {
                 let (key, new_pin_enc) = (key.ok_or(MISSING_PARAMETER)?, new_pin_enc.ok_or(MISSING_PARAMETER)?);
                 self.set_pin(p, memory, key, new_pin_enc, pin_auth.ok_or(MISSING_PARAMETER)?)?;
             }
-            // changePIN
-            4 => {
+            pin_command::CHANGE_PIN => {
                 let (key, new_pin_enc) = (key.ok_or(MISSING_PARAMETER)?, new_pin_enc.ok_or(MISSING_PARAMETER)?);
                 let (pin_hash_enc, pin_auth) =
                     (pin_hash_enc.ok_or(MISSING_PARAMETER)?, pin_auth.ok_or(MISSING_PARAMETER)?);
                 self.change_pin(p, memory, key, pin_hash_enc, new_pin_enc, pin_auth)?;
             }
-            // getPinToken
-            5 => {
+            pin_command::GET_PIN_TOKEN => {
                 let (key, pin_hash_enc) = (key.ok_or(MISSING_PARAMETER)?, pin_hash_enc.ok_or(MISSING_PARAMETER)?);
                 let token = self.get_pin_token(p, memory, key, pin_hash_enc)?;
                 w.map(1);
@@ -284,8 +308,19 @@ impl<'v, B: BackupStore> Authenticator<'v, B> {
     /// Check a PIN against the vault, which counts, throttles and wipes as it
     /// sees fit. On success, the seed.
     fn try_pin(&mut self, p: &mut impl Platform, memory: &mut [Block], pin: &[u8; 16]) -> Result<Seed> {
-        let now = p.now_ms();
-        match self.vault.attempt(&mut self.bkp, &self.cfg, memory, &pin_values(pin), now) {
+        let mut attempt = self.vault.attempt(&mut self.bkp, &self.cfg, memory, &pin_values(pin), p.now_ms());
+        if let Attempt::TooSoon { retry_in_ms } = attempt {
+            // Still locked out after a wrong PIN: wait it out here rather
+            // than answer "blocked", which hosts follow with "unplug it".
+            if retry_in_ms > MAX_PIN_WAIT_MS {
+                return Err(PIN_AUTH_BLOCKED);
+            }
+            if !p.wait_ms(retry_in_ms) {
+                return Err(KEEPALIVE_CANCEL);
+            }
+            attempt = self.vault.attempt(&mut self.bkp, &self.cfg, memory, &pin_values(pin), p.now_ms());
+        }
+        match attempt {
             Attempt::Unlocked(seed) => Ok(seed),
             Attempt::TooSoon { .. } => Err(PIN_AUTH_BLOCKED),
             Attempt::Misconfigured => Err(OTHER),
@@ -350,9 +385,10 @@ impl<'v, B: BackupStore> Authenticator<'v, B> {
         if !crypto::verify16(&shared[..], &[new_pin_enc, pin_hash_enc], pin_auth) {
             return Err(PIN_AUTH_INVALID);
         }
+        // Check the new PIN first, so a too-short one doesn't cost an attempt.
+        let new = new_pin_hash(&shared, new_pin_enc)?;
         let old = Self::decrypt_pin_hash(&shared, pin_hash_enc)?;
         let seed = self.try_pin(p, memory, &old)?;
-        let new = new_pin_hash(&shared, new_pin_enc)?;
         // Tokens handed out under the old PIN are no longer good.
         self.session = None;
         self.store(p, memory, &new, &seed)
