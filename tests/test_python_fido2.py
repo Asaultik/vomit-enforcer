@@ -433,11 +433,10 @@ class PinHandling(WithSim):
         self.assertEqual(self.host.pin.get_pin_retries()[0], 8)
         expect_error(self, ERR.PIN_INVALID, self.host.pin.get_pin_token, "0000")
         self.assertEqual(self.host.pin.get_pin_retries()[0], 7)
-        # Straight away, even the right PIN is refused and nothing is counted.
-        expect_error(self, ERR.PIN_AUTH_BLOCKED, self.host.pin.get_pin_token, PIN)
-        self.assertEqual(self.host.pin.get_pin_retries()[0], 7)
-        time.sleep(0.2)
+        # Straight away: held until the lockout is over, then checked.
+        start = time.monotonic()
         self.host.pin.get_pin_token(PIN)
+        self.assertGreaterEqual(time.monotonic() - start, 0.1)
         self.assertEqual(self.host.pin.get_pin_retries()[0], 8)
 
     def test_wrong_pin_ends_the_session(self):

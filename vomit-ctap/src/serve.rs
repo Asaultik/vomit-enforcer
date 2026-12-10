@@ -154,12 +154,7 @@ impl<IO: CoreIo> Host<'_, IO> {
     }
 
     fn wait_for_touch(&mut self) -> Presence {
-        // The only thing the bridge may send during a request is a cancel for
-        // it. That is one fixed frame, so look for exactly those bytes.
-        let mut cancel = [0u8; OVERHEAD];
-        let cancel_len = frame::encode(Kind::Cancel, self.id, &[], &mut cancel).map_or(0, |f| f.len());
-        let mut recent = [0u8; OVERHEAD];
-
+        let mut cancel = CancelWatch::new(self.id);
         let start = self.io.now_ms();
         // A button already held when the request arrives does not count: it
         // has to be released first, then pressed and held.
@@ -170,12 +165,8 @@ impl<IO: CoreIo> Host<'_, IO> {
             if now.saturating_sub(start) >= self.up_timeout_ms {
                 return Presence::TimedOut;
             }
-            while let Some(byte) = self.io.read_byte() {
-                recent.rotate_left(1);
-                recent[OVERHEAD - 1] = byte;
-                if cancel_len == OVERHEAD && recent == cancel {
-                    return Presence::Cancelled;
-                }
+            if cancel.seen(self.io) {
+                return Presence::Cancelled;
             }
             if !self.io.button_down() {
                 released = true;
@@ -194,6 +185,35 @@ impl<IO: CoreIo> Host<'_, IO> {
     }
 }
 
+/// Watches the line for the bridge cancelling request `id`. The only thing
+/// the bridge may send while a request is being handled is that one fixed
+/// frame, so this looks for exactly those bytes and drops everything else.
+struct CancelWatch {
+    cancel: [u8; OVERHEAD],
+    recent: [u8; OVERHEAD],
+}
+
+impl CancelWatch {
+    fn new(id: u8) -> Self {
+        let mut cancel = [0u8; OVERHEAD];
+        // A cancel frame has no payload, so it is exactly OVERHEAD bytes.
+        let _ = frame::encode(Kind::Cancel, id, &[], &mut cancel);
+        Self { cancel, recent: [0; OVERHEAD] }
+    }
+
+    /// Read whatever has arrived. True once the cancel has been seen.
+    fn seen(&mut self, io: &mut impl CoreIo) -> bool {
+        while let Some(byte) = io.read_byte() {
+            self.recent.rotate_left(1);
+            self.recent[OVERHEAD - 1] = byte;
+            if self.recent == self.cancel {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 impl<IO: CoreIo> Platform for Host<'_, IO> {
     fn now_ms(&mut self) -> u64 {
         self.io.now_ms()
@@ -205,6 +225,18 @@ impl<IO: CoreIo> Platform for Host<'_, IO> {
         sample[4..].copy_from_slice(&self.io.now_ms().to_le_bytes());
         self.drbg.reseed(&sample);
         self.drbg.fill(out);
+    }
+
+    fn wait_ms(&mut self, ms: u64) -> bool {
+        let mut cancel = CancelWatch::new(self.id);
+        let until = self.io.now_ms().saturating_add(ms);
+        while self.io.now_ms() < until {
+            if cancel.seen(self.io) {
+                return false;
+            }
+            self.io.idle();
+        }
+        true
     }
 
     fn user_presence(&mut self) -> Presence {
@@ -269,7 +301,7 @@ mod tests {
     const CFG: Config = Config {
         max_failures: 8,
         base_delay_ms: 1000,
-        max_delay_ms: 60_000,
+        max_delay_ms: 30_000,
         change_window_ms: 60_000,
         kdf: KdfParams { passes: 1 },
     };

@@ -16,7 +16,7 @@ use vomit_ctap::status;
 const CFG: Config = Config {
     max_failures: 8,
     base_delay_ms: 1_000,
-    max_delay_ms: 60_000,
+    max_delay_ms: 30_000,
     change_window_ms: 60_000,
     kdf: KdfParams { passes: 1 },
 };
@@ -28,13 +28,17 @@ struct World {
     drbg: Drbg,
     presence: Presence,
     touches: u32,
+    /// Total time the authenticator chose to wait.
+    waited: u64,
+    /// Whether the host cancels while the authenticator waits.
+    cancel_waits: bool,
 }
 
 impl World {
     fn new() -> Self {
         let mut drbg = Drbg::new();
         drbg.reseed(b"test");
-        Self { now: 0, drbg, presence: Presence::Confirmed, touches: 0 }
+        Self { now: 0, drbg, presence: Presence::Confirmed, touches: 0, waited: 0, cancel_waits: false }
     }
 }
 
@@ -44,6 +48,11 @@ impl Platform for World {
     }
     fn random(&mut self, out: &mut [u8]) {
         self.drbg.fill(out);
+    }
+    fn wait_ms(&mut self, ms: u64) -> bool {
+        self.waited += ms;
+        self.now += ms;
+        !self.cancel_waits
     }
     fn user_presence(&mut self) -> Presence {
         self.touches += 1;
@@ -352,14 +361,33 @@ fn a_reset_does_not_shorten_a_lockout() {
     let mut host = Host::boot(&mut vault, &mut registers, World::new());
     assert_eq!(host.set_pin(PIN), status::OK);
     assert_eq!(host.token(b"0000"), Err(status::PIN_INVALID));
-    assert_eq!(host.token(b"0000"), Err(status::PIN_AUTH_BLOCKED));
     let mut world = host.stop();
 
-    // Resetting restarts the clock, and the lockout with it.
+    // Resetting restarts the clock, and the lockout with it: the next PIN
+    // is held for the whole lockout before it is checked.
     world.now = 0;
+    world.waited = 0;
     let mut host = Host::boot(&mut vault, &mut registers, world);
-    assert_eq!(host.token(PIN), Err(status::PIN_AUTH_BLOCKED));
-    host.world.now = CFG.base_delay_ms;
+    assert!(host.token(PIN).is_ok());
+    assert_eq!(host.world.waited, CFG.base_delay_ms);
+}
+
+#[test]
+fn a_pin_typed_during_a_lockout_waits_instead_of_saying_blocked() {
+    let (mut vault, mut registers) = (Vault::new(), MemBackup::default());
+    let mut host = Host::boot(&mut vault, &mut registers, World::new());
+    assert_eq!(host.set_pin(PIN), status::OK);
+    // Three typos in a row: each waits out the lockout of the one before,
+    // then counts. Never "blocked".
+    for (i, wait) in [0, 1_000, 2_000].into_iter().enumerate() {
+        let before = host.world.waited;
+        assert_eq!(host.token(b"0000"), Err(status::PIN_INVALID), "typo {i}");
+        assert_eq!(host.world.waited - before, wait);
+    }
+    // The host gives up while waiting: nothing is counted.
+    host.world.cancel_waits = true;
+    assert_eq!(host.token(PIN), Err(status::KEEPALIVE_CANCEL));
+    host.world.cancel_waits = false;
     assert!(host.token(PIN).is_ok());
 }
 

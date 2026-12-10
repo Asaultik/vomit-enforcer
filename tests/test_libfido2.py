@@ -30,7 +30,6 @@ ERR_RX = -2
 ERR_UNSUPPORTED_OPTION = 0x2B
 ERR_NO_CREDENTIALS = 0x2E
 ERR_PIN_INVALID = 0x31
-ERR_PIN_AUTH_BLOCKED = 0x34
 ERR_PIN_NOT_SET = 0x35
 ERR_PIN_REQUIRED = 0x36
 ERR_ACTION_TIMEOUT = 0x3A
@@ -339,12 +338,12 @@ class WrongPin(WithDevice):
         self.check(lib.fido_dev_get_assert(dev, a, b"000000"), ERR_PIN_INVALID)
         self.check(lib.fido_dev_get_retry_count(dev, byref(retries)))
         self.assertEqual(retries.value, 7)
-        # Too soon: refused without being checked or counted.
-        self.check(lib.fido_dev_get_assert(dev, a, self.PIN), ERR_PIN_AUTH_BLOCKED)
-        self.check(lib.fido_dev_get_retry_count(dev, byref(retries)))
-        self.assertEqual(retries.value, 7)
-        time.sleep(0.2)
+        # Straight away: the device holds the PIN until the lockout is over,
+        # then checks it. Never "blocked", which systemd answers with "remove
+        # and reinsert the token", and unplugging wipes this one.
+        start = time.monotonic()
         self.check(lib.fido_dev_get_assert(dev, a, self.PIN))
+        self.assertGreaterEqual(time.monotonic() - start, 0.1)
         self.check(lib.fido_dev_get_retry_count(dev, byref(retries)))
         self.assertEqual(retries.value, 8)
 
