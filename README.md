@@ -16,9 +16,10 @@ secret.
 
 | Part | State |
 | --- | --- |
-| Vault and key derivation (`vomit-core`) | Tested on a PC. Ran on a real F411 in the bench firmware. |
+| Vault and key derivation (`vomit-core`) | Tested on a PC; known-answer vectors checked against an independent Python implementation. |
 | FIDO2 logic (`vomit-link`, `vomit-ctap`) | Tested on a PC, including against python-fido2 and libfido2. |
-| Firmware (`fw-core`, `fw-bridge`) | Runs on the boards: device info and setting a PIN work over USB. Enrolling a disk has not succeeded on hardware yet (one fix for it is untested there). |
+| Firmware (`fw-core`, `fw-bridge`) | **Works on the boards** (F411 Black Pill + RP2040-Zero): `systemd-cryptenroll` enrol and `systemd-cryptsetup` unlock of a LUKS2 volume, a wrong PIN refused, and a power cut wiping the core. Registering and signing in on WebAuthn test sites works in a browser. |
+| Debug port | Open. Anyone with an ST-Link can read the vault and the master key, then guess the PIN offline. Fine for development, not for real use. |
 | Tamper input, readout protection, enclosure | Not started. |
 | PIN on the device itself (dial) | Not started. For now the host asks for the PIN, as with any FIDO2 key. |
 
