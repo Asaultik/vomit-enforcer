@@ -278,6 +278,23 @@ These are understood and not yet dealt with.
 1. **Duress PIN:** none for now.
 2. **Cold-boot threshold** for the thermal sensor: needs measuring.
 
+## To do, in order
+
+1. **Tamper shell ("icewall"):** mesh, lid or light sensor and an absolute
+   cold threshold, wired-OR'd into the RTC tamper input so the backup
+   registers are erased in hardware; rate-of-cooling checks in firmware.
+   Until this exists, the debug port is the easy way in.
+2. **Power:** LiPo, charger, a low-quiescent regulator, and Stop mode
+   between requests so the battery lasts months, not days.
+3. **Readout protection**, on the STM32U585. On the F411 level 2 is
+   irreversible and known to be glitchable, so the shell matters more there.
+4. **PIN on the device** (dial). A long PIN is what makes a stolen RAM dump
+   useless: unlike a TPM PIN, which is only a rule the chip enforces, this
+   PIN is part of the encryption of the secret, so it must still be guessed
+   offline.
+5. **Host attestation**, below.
+6. **Passkeys** (credentials stored on the device).
+
 ## To do: the host may be tampered with (important)
 
 The device cannot tell whether the machine it unlocks has been tampered with.
@@ -298,6 +315,18 @@ Planned, not designed in detail yet:
   the quote. With Microsoft's third-party key in db, an old signed bootloader
   can reproduce PCR 7; enrolling option ROM hashes instead
   (`sbctl enroll-keys --tpm-eventlog`) closes that.
+
+  What attestation can't do, so nobody counts on it for this:
+  * **Firmware implants.** The firmware does the measuring. Firmware flashed
+    by an attacker (the board's BIOS Flashback button is enough, unless AMD
+    Platform Secure Boot is fused on) reports whatever PCR values it likes,
+    PCR 0 included. Attestation catches a swapped bootloader, kernel or
+    initrd, or Secure Boot turned off; not this.
+  * **A broken TPM.** faulTPM-style glitching extracts the whole fTPM,
+    attestation key included, and then quotes can be forged. Attestation is
+    only as strong as the TPM signing it.
+  * **After unlock.** The disk key then sits in the host's RAM; this device
+    can't protect it there.
 * **Signing: trusted display and confirm on the device**, so the host cannot
   show one thing and sign another.
 * **Login:** FIDO2 origin binding already covers it.
